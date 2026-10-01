@@ -23,8 +23,18 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      # This repository uses the SHA-256 object format, which actions/checkout
+      # cannot fetch (the runner's git initialises a SHA-1 repository and the
+      # fetch fails with "couldn't find remote ref"). Downloading a tarball via
+      # the REST API sidesteps git entirely.
+      - name: Download repository contents
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p site
+          gh api "repos/${{ github.repository }}/tarball/${{ github.sha }}" > repo.tar.gz
+          tar -xzf repo.tar.gz --strip-components=1 -C site
+          rm -rf repo.tar.gz site/.github
 
       - name: Configure Pages
         uses: actions/configure-pages@v5
@@ -32,7 +42,7 @@ jobs:
       - name: Upload site
         uses: actions/upload-pages-artifact@v3
         with:
-          path: .
+          path: site
 
       - name: Deploy
         id: deployment

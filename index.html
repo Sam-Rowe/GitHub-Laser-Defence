@@ -1,0 +1,1510 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover">
+<title>LASER DEFENCE</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    cursor: crosshair;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background:
+      radial-gradient(ellipse at 50% 40%, #0a0a18 0%, #000 70%);
+  }
+  canvas {
+    display: block;
+    image-rendering: optimizeSpeed;
+    box-shadow: 0 0 60px rgba(0, 255, 200, 0.12);
+  }
+  /* CRT scanline + vignette overlay sits above the canvas */
+  #crt {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background:
+      repeating-linear-gradient(
+        to bottom,
+        rgba(0, 0, 0, 0) 0px,
+        rgba(0, 0, 0, 0) 2px,
+        rgba(0, 0, 0, 0.22) 3px,
+        rgba(0, 0, 0, 0.22) 4px
+      );
+    mix-blend-mode: multiply;
+  }
+  #vig {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(ellipse at center, rgba(0,0,0,0) 55%, rgba(0,0,0,0.75) 100%);
+  }
+  #noscript {
+    color: #0ff;
+    font: 16px monospace;
+    text-align: center;
+    padding-top: 40vh;
+  }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="game"></canvas></div>
+<div id="crt"></div>
+<div id="vig"></div>
+<noscript><div id="noscript">JavaScript is required to play LASER DEFENCE.</div></noscript>
+
+<script>
+"use strict";
+
+/* ========================================================================
+   LASER DEFENCE
+   A single-file city defence game. Retro vector arcade styling.
+   All tuning lives in CONFIG so difficulty can be adjusted on the day.
+   ===================================================================== */
+
+const CONFIG = {
+  W: 1280,
+  H: 720,
+  groundY: 648,
+
+  cityXs:   [300, 640, 980],
+  turretXs: [100, 455, 825, 1180],
+
+  cityWidth: 150,
+  turretRadius: 26,
+
+  ammoPerTurret: 12,
+  turretCooldown: 0.16,
+
+  boltSpeed: 880,
+  boltRadius: 3,
+
+  blastMaxRadius: 70,
+  blastGrowSpeed: 190,
+  blastHoldTime: 0.1,
+  blastShrinkSpeed: 150,
+
+  bombBaseSpeed: 105,
+  bombRadius: 5,
+
+  shipBaseSpeed: 44,
+
+  waveBreakTime: 3.2,
+  rebuildEveryWaves: 5,
+
+  scoreScout: 25,
+  scoreBomber: 50,
+  scoreMother: 200,
+  scoreBombShotDown: 10,
+  bonusPerAmmo: 25,
+  bonusPerCity: 100,
+
+  attractIdleTimeout: 25,
+  maxParticles: 900,
+};
+
+const PALETTE = {
+  cyan:    "#35f7ff",
+  green:   "#4dff8f",
+  magenta: "#ff3fd0",
+  amber:   "#ffb01f",
+  red:     "#ff3b3b",
+  violet:  "#9d6bff",
+  white:   "#e8fbff",
+  dim:     "#1d4a52",
+};
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+const TAU = Math.PI * 2;
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const rand = (lo, hi) => lo + Math.random() * (hi - lo);
+const randInt = (lo, hi) => Math.floor(rand(lo, hi + 1));
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const dist2 = (ax, ay, bx, by) => {
+  const dx = ax - bx, dy = ay - by;
+  return dx * dx + dy * dy;
+};
+
+// Deterministic PRNG so each city keeps the same skyline for a whole game.
+function makeRng(seed) {
+  let s = seed >>> 0 || 1;
+  return function () {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >> 17;
+    s ^= s << 5;  s >>>= 0;
+    return s / 4294967296;
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Audio - everything synthesised, no asset files                      */
+/* ------------------------------------------------------------------ */
+
+const Sound = {
+  ctx: null,
+  master: null,
+  muted: false,
+
+  init() {
+    if (this.ctx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try {
+      this.ctx = new AC();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.5;
+      this.master.connect(this.ctx.destination);
+    } catch (e) {
+      this.ctx = null;
+    }
+  },
+
+  resume() {
+    if (this.ctx && this.ctx.state === "suspended") this.ctx.resume();
+  },
+
+  tone({ freq = 440, endFreq = null, dur = 0.12, type = "square", vol = 0.2 }) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t);
+    if (endFreq !== null) osc.frequency.exponentialRampToValueAtTime(Math.max(1, endFreq), t + dur);
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.exponentialRampToValueAtTime(vol, t + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(gain).connect(this.master);
+    osc.start(t);
+    osc.stop(t + dur + 0.02);
+  },
+
+  noise({ dur = 0.3, vol = 0.3, from = 1800, to = 90 }) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime;
+    const len = Math.floor(this.ctx.sampleRate * dur);
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const filt = this.ctx.createBiquadFilter();
+    filt.type = "lowpass";
+    filt.frequency.setValueAtTime(from, t);
+    filt.frequency.exponentialRampToValueAtTime(to, t + dur);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(vol, t);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(filt).connect(gain).connect(this.master);
+    src.start(t);
+  },
+
+  fire()      { this.tone({ freq: 1200, endFreq: 260, dur: 0.1, type: "square", vol: 0.12 }); },
+  blast()     { this.noise({ dur: 0.32, vol: 0.26, from: 1600, to: 80 }); },
+  hit()       { this.tone({ freq: 320, endFreq: 90, dur: 0.16, type: "sawtooth", vol: 0.16 }); },
+  cityLost()  { this.noise({ dur: 0.8, vol: 0.38, from: 900, to: 40 });
+                this.tone({ freq: 180, endFreq: 40, dur: 0.7, type: "triangle", vol: 0.22 }); },
+  dryFire()   { this.tone({ freq: 140, endFreq: 110, dur: 0.06, type: "square", vol: 0.08 }); },
+  waveClear() { [523, 659, 784, 1046].forEach((f, i) =>
+                  setTimeout(() => this.tone({ freq: f, dur: 0.14, type: "square", vol: 0.14 }), i * 90)); },
+  gameOver()  { [440, 349, 262, 196].forEach((f, i) =>
+                  setTimeout(() => this.tone({ freq: f, dur: 0.4, type: "triangle", vol: 0.2 }), i * 220)); },
+};
+
+/* ------------------------------------------------------------------ */
+/* Canvas setup and letterbox scaling                                  */
+/* ------------------------------------------------------------------ */
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d", { alpha: false });
+let viewScale = 1;
+
+function resize() {
+  const dpr = clamp(window.devicePixelRatio || 1, 1, 2);
+  const scale = Math.min(window.innerWidth / CONFIG.W, window.innerHeight / CONFIG.H);
+  viewScale = scale;
+  canvas.style.width = Math.floor(CONFIG.W * scale) + "px";
+  canvas.style.height = Math.floor(CONFIG.H * scale) + "px";
+  canvas.width = Math.floor(CONFIG.W * scale * dpr);
+  canvas.height = Math.floor(CONFIG.H * scale * dpr);
+  ctx.setTransform(scale * dpr, 0, 0, scale * dpr, 0, 0);
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+}
+window.addEventListener("resize", resize);
+
+/* ------------------------------------------------------------------ */
+/* Drawing helpers                                                     */
+/* ------------------------------------------------------------------ */
+
+function glow(colour, width, blur, fn) {
+  ctx.save();
+  ctx.strokeStyle = colour;
+  ctx.fillStyle = colour;
+  ctx.lineWidth = width;
+  ctx.shadowColor = colour;
+  ctx.shadowBlur = blur;
+  fn();
+  ctx.restore();
+}
+
+function poly(points, close = true) {
+  ctx.beginPath();
+  ctx.moveTo(points[0][0], points[0][1]);
+  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i][0], points[i][1]);
+  if (close) ctx.closePath();
+}
+
+function text(str, x, y, { size = 20, colour = PALETTE.cyan, align = "left", blur = 12, weight = "bold" } = {}) {
+  ctx.save();
+  ctx.font = `${weight} ${size}px "Courier New", ui-monospace, monospace`;
+  ctx.textAlign = align;
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = colour;
+  ctx.shadowColor = colour;
+  ctx.shadowBlur = blur;
+  ctx.fillText(str, x, y);
+  ctx.restore();
+}
+
+/* ------------------------------------------------------------------ */
+/* Game state                                                          */
+/* ------------------------------------------------------------------ */
+
+const STATE = {
+  ATTRACT: "attract",
+  PLAYING: "playing",
+  WAVEBREAK: "wavebreak",
+  GAMEOVER: "gameover",
+};
+
+const game = {
+  state: STATE.ATTRACT,
+  paused: false,
+  time: 0,
+  idleTimer: 0,
+
+  score: 0,
+  highScore: 0,
+  wave: 0,
+
+  cities: [],
+  turrets: [],
+  ships: [],
+  bombs: [],
+  bolts: [],
+  blasts: [],
+  particles: [],
+  floaters: [],
+  stars: [],
+
+  spawnQueue: 0,
+  spawnTimer: 0,
+  waveDef: null,
+  breakTimer: 0,
+  bonusLines: [],
+
+  shake: 0,
+  flash: 0,
+  aim: { x: CONFIG.W / 2, y: CONFIG.H / 2 },
+};
+
+function loadHighScore() {
+  try {
+    const v = parseInt(window.localStorage.getItem("laserDefence.highScore") || "0", 10);
+    game.highScore = Number.isFinite(v) ? v : 0;
+  } catch (e) {
+    game.highScore = 0;
+  }
+}
+
+function saveHighScore() {
+  try {
+    window.localStorage.setItem("laserDefence.highScore", String(game.highScore));
+  } catch (e) { /* storage may be blocked; score just won't persist */ }
+}
+
+/* ------------------------------------------------------------------ */
+/* Starfield                                                           */
+/* ------------------------------------------------------------------ */
+
+function makeStars() {
+  game.stars = [];
+  for (let i = 0; i < 130; i++) {
+    game.stars.push({
+      x: rand(0, CONFIG.W),
+      y: rand(0, CONFIG.groundY - 30),
+      r: rand(0.4, 1.6),
+      tw: rand(0, TAU),
+      sp: rand(0.6, 2.4),
+    });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Entity construction                                                 */
+/* ------------------------------------------------------------------ */
+
+function makeCity(x, index) {
+  const rng = makeRng(0x9e37 + index * 7919 + randInt(0, 10000));
+  const buildings = [];
+  const w = CONFIG.cityWidth;
+  let cursor = x - w / 2;
+  while (cursor < x + w / 2 - 8) {
+    const bw = 14 + rng() * 20;
+    const bh = 22 + rng() * 54;
+    buildings.push({ x: cursor, w: Math.min(bw, x + w / 2 - cursor), h: bh, lit: rng() > 0.4 });
+    cursor += bw + 3 + rng() * 5;
+  }
+  return { x, index, alive: true, buildings, rubbleSeed: randInt(1, 99999) };
+}
+
+function makeTurret(x, index) {
+  return {
+    x,
+    y: CONFIG.groundY,
+    index,
+    alive: true,
+    ammo: CONFIG.ammoPerTurret,
+    cooldown: 0,
+    angle: -Math.PI / 2,
+    recoil: 0,
+  };
+}
+
+const SHIP_TYPES = {
+  scout:  { hp: 1, r: 13, speed: 1.55, score: CONFIG.scoreScout,  colour: PALETTE.magenta, bombCd: [3.4, 6.5] },
+  bomber: { hp: 2, r: 19, speed: 0.95, score: CONFIG.scoreBomber, colour: PALETTE.amber,   bombCd: [1.6, 3.0] },
+  mother: { hp: 5, r: 34, speed: 0.55, score: CONFIG.scoreMother, colour: PALETTE.violet,  bombCd: [2.2, 3.6] },
+};
+
+function makeShip(type, opts = {}) {
+  const def = SHIP_TYPES[type];
+  const speedMul = game.waveDef ? game.waveDef.speed : 1;
+  const x = opts.x !== undefined ? opts.x : rand(60, CONFIG.W - 60);
+  const y = opts.y !== undefined ? opts.y : rand(-120, -30);
+  const pattern = opts.pattern || pick(["dive", "weave", "weave", "hover"]);
+  return {
+    type,
+    def,
+    x, y,
+    hp: def.hp,
+    r: def.r,
+    alive: true,
+    pattern,
+    baseX: x,
+    phase: rand(0, TAU),
+    amp: rand(40, 130),
+    freq: rand(0.5, 1.2),
+    vy: CONFIG.shipBaseSpeed * def.speed * speedMul * rand(0.85, 1.15),
+    driftX: rand(-26, 26),
+    hoverY: rand(170, 330),
+    hoverLeft: rand(6, 11),
+    bombTimer: rand(def.bombCd[0] * 0.4, def.bombCd[1]),
+    hitFlash: 0,
+    spin: rand(-0.6, 0.6),
+    rot: 0,
+  };
+}
+
+function makeBomb(x, y, targetX, targetY) {
+  const dx = targetX - x, dy = targetY - y;
+  const len = Math.hypot(dx, dy) || 1;
+  const speedMul = game.waveDef ? game.waveDef.speed : 1;
+  const sp = CONFIG.bombBaseSpeed * speedMul;
+  return {
+    x, y,
+    vx: (dx / len) * sp,
+    vy: (dy / len) * sp,
+    r: CONFIG.bombRadius,
+    alive: true,
+    trail: [],
+  };
+}
+
+function makeBolt(fromX, fromY, toX, toY) {
+  const dx = toX - fromX, dy = toY - fromY;
+  const len = Math.hypot(dx, dy) || 1;
+  return {
+    x: fromX, y: fromY,
+    ox: fromX, oy: fromY,
+    tx: toX, ty: toY,
+    vx: (dx / len) * CONFIG.boltSpeed,
+    vy: (dy / len) * CONFIG.boltSpeed,
+    total: len,
+    travelled: 0,
+    alive: true,
+  };
+}
+
+function makeBlast(x, y, maxR = CONFIG.blastMaxRadius, friendly = true) {
+  return {
+    x, y,
+    r: 2,
+    max: maxR,
+    phase: "grow",
+    hold: 0,
+    friendly,
+    kills: 0,
+    alive: true,
+  };
+}
+
+function addParticles(x, y, count, colour, speedRange = [40, 280], lifeRange = [0.3, 0.9]) {
+  const budget = CONFIG.maxParticles - game.particles.length;
+  const n = Math.min(count, Math.max(0, budget));
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, TAU);
+    const s = rand(speedRange[0], speedRange[1]);
+    const life = rand(lifeRange[0], lifeRange[1]);
+    game.particles.push({
+      x, y,
+      vx: Math.cos(a) * s,
+      vy: Math.sin(a) * s,
+      life, maxLife: life,
+      colour,
+      size: rand(1, 2.6),
+    });
+  }
+}
+
+function addFloater(x, y, str, colour) {
+  game.floaters.push({ x, y, str, colour, life: 1.1, maxLife: 1.1 });
+}
+
+/* ------------------------------------------------------------------ */
+/* Wave definition                                                     */
+/* ------------------------------------------------------------------ */
+
+function waveDefFor(n) {
+  return {
+    n,
+    count: Math.min(6 + n * 2, 34),
+    interval: Math.max(1.75 - n * 0.075, 0.38),
+    speed: 1 + (n - 1) * 0.085,
+    bomberChance: n >= 2 ? Math.min(0.14 + (n - 2) * 0.045, 0.5) : 0,
+    motherChance: n >= 5 ? Math.min(0.05 + (n - 5) * 0.022, 0.18) : 0,
+  };
+}
+
+function rollShipType(def) {
+  const roll = Math.random();
+  if (roll < def.motherChance) return "mother";
+  if (roll < def.motherChance + def.bomberChance) return "bomber";
+  return "scout";
+}
+
+/* ------------------------------------------------------------------ */
+/* Game lifecycle                                                      */
+/* ------------------------------------------------------------------ */
+
+function newGame() {
+  game.score = 0;
+  game.wave = 0;
+  game.cities = CONFIG.cityXs.map(makeCity);
+  game.turrets = CONFIG.turretXs.map(makeTurret);
+  game.ships.length = 0;
+  game.bombs.length = 0;
+  game.bolts.length = 0;
+  game.blasts.length = 0;
+  game.particles.length = 0;
+  game.floaters.length = 0;
+  game.shake = 0;
+  game.flash = 0;
+  game.paused = false;
+  makeStars();
+  startWave(1);
+  game.state = STATE.PLAYING;
+}
+
+function startWave(n) {
+  game.wave = n;
+  game.waveDef = waveDefFor(n);
+  game.spawnQueue = game.waveDef.count;
+  game.spawnTimer = 0.8;
+  game.turrets.forEach((t) => { if (t.alive) t.ammo = CONFIG.ammoPerTurret; });
+  game.state = STATE.PLAYING;
+}
+
+function endWave() {
+  Sound.waveClear();
+  const ammoLeft = game.turrets.reduce((s, t) => s + (t.alive ? t.ammo : 0), 0);
+  const citiesLeft = game.cities.filter((c) => c.alive).length;
+  const ammoBonus = ammoLeft * CONFIG.bonusPerAmmo;
+  const cityBonus = citiesLeft * CONFIG.bonusPerCity;
+  game.score += ammoBonus + cityBonus;
+
+  game.bonusLines = [
+    `WAVE ${game.wave} CLEARED`,
+    `UNUSED CHARGE  ${ammoLeft} x ${CONFIG.bonusPerAmmo} = ${ammoBonus}`,
+    `CITIES STANDING  ${citiesLeft} x ${CONFIG.bonusPerCity} = ${cityBonus}`,
+  ];
+
+  // Every few waves, rebuild one lost city and bring back one lost turret.
+  if (game.wave % CONFIG.rebuildEveryWaves === 0) {
+    const deadCity = game.cities.find((c) => !c.alive);
+    if (deadCity) {
+      const rebuilt = makeCity(deadCity.x, deadCity.index);
+      game.cities[deadCity.index] = rebuilt;
+      game.bonusLines.push("CITY REBUILT");
+    }
+    const deadTurret = game.turrets.find((t) => !t.alive);
+    if (deadTurret) {
+      deadTurret.alive = true;
+      deadTurret.ammo = CONFIG.ammoPerTurret;
+      game.bonusLines.push("BATTERY RESTORED");
+    }
+  }
+
+  game.breakTimer = CONFIG.waveBreakTime;
+  game.state = STATE.WAVEBREAK;
+}
+
+function gameOver() {
+  game.state = STATE.GAMEOVER;
+  game.idleTimer = 0;
+  Sound.gameOver();
+  if (game.score > game.highScore) {
+    game.highScore = game.score;
+    saveHighScore();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Input                                                               */
+/* ------------------------------------------------------------------ */
+
+function toGameCoords(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: clamp((clientX - rect.left) / viewScale, 0, CONFIG.W),
+    y: clamp((clientY - rect.top) / viewScale, 0, CONFIG.H),
+  };
+}
+
+function onPointerMove(e) {
+  const p = toGameCoords(e.clientX, e.clientY);
+  game.aim.x = p.x;
+  game.aim.y = p.y;
+}
+
+function onPointerDown(e) {
+  Sound.init();
+  Sound.resume();
+  const p = toGameCoords(e.clientX, e.clientY);
+  game.aim.x = p.x;
+  game.aim.y = p.y;
+
+  if (game.state === STATE.ATTRACT) { newGame(); return; }
+  if (game.state === STATE.GAMEOVER) {
+    if (game.idleTimer > 1.0) newGame();
+    return;
+  }
+  if (game.paused) { game.paused = false; return; }
+  if (game.state === STATE.PLAYING || game.state === STATE.WAVEBREAK) fireAt(p.x, p.y);
+}
+
+window.addEventListener("mousemove", onPointerMove, { passive: true });
+window.addEventListener("mousedown", onPointerDown);
+
+window.addEventListener("touchstart", (e) => {
+  e.preventDefault();
+  const t = e.changedTouches[0];
+  onPointerDown({ clientX: t.clientX, clientY: t.clientY });
+}, { passive: false });
+
+window.addEventListener("touchmove", (e) => {
+  const t = e.changedTouches[0];
+  onPointerMove({ clientX: t.clientX, clientY: t.clientY });
+}, { passive: true });
+
+window.addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (k === "p" || k === "escape") {
+    if (game.state === STATE.PLAYING || game.state === STATE.WAVEBREAK) {
+      game.paused = !game.paused;
+      e.preventDefault();
+    }
+  } else if (k === "m") {
+    Sound.muted = !Sound.muted;
+  } else if (k === " " || k === "enter") {
+    Sound.init();
+    Sound.resume();
+    if (game.state === STATE.ATTRACT) newGame();
+    else if (game.state === STATE.GAMEOVER && game.idleTimer > 1.0) newGame();
+    else if (game.paused) game.paused = false;
+    e.preventDefault();
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && game.state === STATE.PLAYING) game.paused = true;
+});
+
+/* ------------------------------------------------------------------ */
+/* Firing                                                              */
+/* ------------------------------------------------------------------ */
+
+function fireAt(tx, ty) {
+  // Don't let players detonate blasts inside their own cities.
+  if (ty > CONFIG.groundY - 12) ty = CONFIG.groundY - 12;
+
+  let best = null;
+  let bestD = Infinity;
+  for (const t of game.turrets) {
+    if (!t.alive || t.ammo <= 0 || t.cooldown > 0) continue;
+    const d = dist2(t.x, t.y, tx, ty);
+    if (d < bestD) { bestD = d; best = t; }
+  }
+
+  if (!best) {
+    const anyAmmo = game.turrets.some((t) => t.alive && t.ammo > 0);
+    if (!anyAmmo) Sound.dryFire();
+    return;
+  }
+
+  const muzzleX = best.x + Math.cos(best.angle) * CONFIG.turretRadius;
+  const muzzleY = best.y - 18 + Math.sin(best.angle) * CONFIG.turretRadius;
+  game.bolts.push(makeBolt(muzzleX, muzzleY, tx, ty));
+  best.ammo--;
+  best.cooldown = CONFIG.turretCooldown;
+  best.recoil = 1;
+  addParticles(muzzleX, muzzleY, 5, PALETTE.cyan, [30, 140], [0.1, 0.3]);
+  Sound.fire();
+}
+
+/* ------------------------------------------------------------------ */
+/* Updates                                                             */
+/* ------------------------------------------------------------------ */
+
+function update(dt) {
+  game.time += dt;
+  game.shake = Math.max(0, game.shake - dt * 36);
+  game.flash = Math.max(0, game.flash - dt * 3.2);
+
+  for (const s of game.stars) s.tw += dt * s.sp;
+
+  if (game.state === STATE.ATTRACT) { updateAttract(dt); return; }
+  if (game.state === STATE.GAMEOVER) {
+    game.idleTimer += dt;
+    updateProjectiles(dt);
+    updateParticles(dt);
+    if (game.idleTimer > CONFIG.attractIdleTimeout) game.state = STATE.ATTRACT;
+    return;
+  }
+  if (game.paused) return;
+
+  updateTurrets(dt);
+  updateShips(dt);
+  updateProjectiles(dt);
+  updateParticles(dt);
+  resolveCollisions();
+
+  if (game.state === STATE.WAVEBREAK) {
+    game.breakTimer -= dt;
+    if (game.breakTimer <= 0) startWave(game.wave + 1);
+    return;
+  }
+
+  // Spawn the current wave over time.
+  if (game.spawnQueue > 0) {
+    game.spawnTimer -= dt;
+    if (game.spawnTimer <= 0) {
+      game.ships.push(makeShip(rollShipType(game.waveDef)));
+      game.spawnQueue--;
+      game.spawnTimer = game.waveDef.interval * rand(0.7, 1.3);
+    }
+  } else if (game.ships.length === 0 && game.bombs.length === 0) {
+    endWave();
+  }
+
+  if (game.cities.every((c) => !c.alive)) gameOver();
+}
+
+function updateAttract(dt) {
+  // Keep a quiet demo running behind the title so the screen is never static.
+  game.idleTimer += dt;
+  if (game.cities.length === 0) {
+    game.cities = CONFIG.cityXs.map(makeCity);
+    game.turrets = CONFIG.turretXs.map(makeTurret);
+  }
+  if (game.stars.length === 0) makeStars();
+  game.waveDef = game.waveDef || waveDefFor(1);
+
+  if (Math.random() < dt * 0.9 && game.ships.length < 5) {
+    game.ships.push(makeShip(pick(["scout", "scout", "bomber"])));
+  }
+  for (const s of game.ships) {
+    s.y += s.vy * dt * 0.7;
+    s.rot += s.spin * dt;
+    if (s.pattern === "weave") s.x = s.baseX + Math.sin(game.time * s.freq + s.phase) * s.amp;
+    if (s.y > CONFIG.groundY - 40) s.alive = false;
+  }
+  game.ships = game.ships.filter((s) => s.alive);
+
+  for (const t of game.turrets) {
+    const target = { x: CONFIG.W / 2 + Math.cos(game.time * 0.5) * 420, y: 200 + Math.sin(game.time * 0.8) * 90 };
+    t.angle = Math.atan2(target.y - (t.y - 18), target.x - t.x);
+  }
+  updateParticles(dt);
+}
+
+function updateTurrets(dt) {
+  for (const t of game.turrets) {
+    if (!t.alive) continue;
+    t.cooldown = Math.max(0, t.cooldown - dt);
+    t.recoil = Math.max(0, t.recoil - dt * 6);
+    let a = Math.atan2(game.aim.y - (t.y - 18), game.aim.x - t.x);
+    // Barrels stay above the horizon.
+    a = clamp(a, -Math.PI * 0.96, -Math.PI * 0.04);
+    t.angle = a;
+  }
+}
+
+function liveTargets() {
+  const out = [];
+  for (const c of game.cities) if (c.alive) out.push({ x: c.x, y: CONFIG.groundY - 20 });
+  for (const t of game.turrets) if (t.alive) out.push({ x: t.x, y: CONFIG.groundY - 10 });
+  return out;
+}
+
+function updateShips(dt) {
+  const targets = liveTargets();
+
+  for (const s of game.ships) {
+    if (!s.alive) continue;
+    s.hitFlash = Math.max(0, s.hitFlash - dt * 5);
+    s.rot += s.spin * dt;
+
+    switch (s.pattern) {
+      case "weave":
+        s.y += s.vy * dt;
+        s.x = s.baseX + Math.sin(game.time * s.freq + s.phase) * s.amp;
+        break;
+      case "hover":
+        if (s.y < s.hoverY) {
+          s.y += s.vy * dt;
+        } else if (s.hoverLeft > 0) {
+          // Hold station and bombard, but only for a while so a wave
+          // can never stall out when the batteries are dry.
+          s.hoverLeft -= dt;
+          s.x += s.driftX * dt;
+          s.y += Math.sin(game.time * 1.4 + s.phase) * 12 * dt;
+          if (s.x < 40 || s.x > CONFIG.W - 40) s.driftX *= -1;
+        } else {
+          s.y += s.vy * 1.4 * dt;
+          s.x += s.driftX * dt;
+        }
+        break;
+      default: // dive
+        s.y += s.vy * dt;
+        s.x += s.driftX * 0.4 * dt;
+        break;
+    }
+
+    s.x = clamp(s.x, 24, CONFIG.W - 24);
+
+    // Drop bombs at what's left on the ground.
+    if (targets.length > 0 && s.y > 40) {
+      s.bombTimer -= dt;
+      if (s.bombTimer <= 0) {
+        const tgt = pick(targets);
+        game.bombs.push(makeBomb(s.x, s.y + s.r, tgt.x + rand(-30, 30), tgt.y));
+        s.bombTimer = rand(s.def.bombCd[0], s.def.bombCd[1]);
+      }
+    }
+
+    // A ship that reaches the ground crashes into whatever is nearest.
+    if (s.y > CONFIG.groundY - 18) {
+      s.alive = false;
+      detonateGround(s.x, CONFIG.groundY - 10, s.r * 2.2);
+    }
+  }
+
+  game.ships = game.ships.filter((s) => s.alive);
+}
+
+function updateProjectiles(dt) {
+  for (const b of game.bolts) {
+    if (!b.alive) continue;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.travelled += CONFIG.boltSpeed * dt;
+    if (b.travelled >= b.total) {
+      b.alive = false;
+      game.blasts.push(makeBlast(b.tx, b.ty));
+      Sound.blast();
+      addParticles(b.tx, b.ty, 10, PALETTE.cyan, [60, 260], [0.2, 0.5]);
+    }
+  }
+  game.bolts = game.bolts.filter((b) => b.alive);
+
+  for (const bl of game.blasts) {
+    if (bl.phase === "grow") {
+      bl.r += CONFIG.blastGrowSpeed * dt;
+      if (bl.r >= bl.max) { bl.r = bl.max; bl.phase = "hold"; bl.hold = CONFIG.blastHoldTime; }
+    } else if (bl.phase === "hold") {
+      bl.hold -= dt;
+      if (bl.hold <= 0) bl.phase = "shrink";
+    } else {
+      bl.r -= CONFIG.blastShrinkSpeed * dt;
+      if (bl.r <= 0) bl.alive = false;
+    }
+  }
+  game.blasts = game.blasts.filter((b) => b.alive);
+
+  for (const bomb of game.bombs) {
+    if (!bomb.alive) continue;
+    bomb.trail.push({ x: bomb.x, y: bomb.y });
+    if (bomb.trail.length > 26) bomb.trail.shift();
+    bomb.x += bomb.vx * dt;
+    bomb.y += bomb.vy * dt;
+    if (bomb.y >= CONFIG.groundY - 6) {
+      bomb.alive = false;
+      detonateGround(bomb.x, CONFIG.groundY - 6, 42);
+    } else if (bomb.x < -40 || bomb.x > CONFIG.W + 40) {
+      bomb.alive = false;
+    }
+  }
+  game.bombs = game.bombs.filter((b) => b.alive);
+}
+
+function updateParticles(dt) {
+  for (const p of game.particles) {
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 220 * dt;
+    p.vx *= 1 - 0.9 * dt;
+  }
+  game.particles = game.particles.filter((p) => p.life > 0);
+
+  for (const f of game.floaters) {
+    f.life -= dt;
+    f.y -= 34 * dt;
+  }
+  game.floaters = game.floaters.filter((f) => f.life > 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Ground impacts and collisions                                       */
+/* ------------------------------------------------------------------ */
+
+function detonateGround(x, y, radius) {
+  game.blasts.push(makeBlast(x, y, radius, false));
+  addParticles(x, y, 26, PALETTE.red, [60, 320], [0.3, 0.9]);
+  game.shake = Math.max(game.shake, 7);
+  Sound.hit();
+
+  let destroyedSomething = false;
+
+  for (const c of game.cities) {
+    if (!c.alive) continue;
+    if (Math.abs(c.x - x) < CONFIG.cityWidth / 2 + radius * 0.35) {
+      c.alive = false;
+      destroyedSomething = true;
+      addParticles(c.x, CONFIG.groundY - 30, 70, PALETTE.amber, [60, 380], [0.5, 1.4]);
+      addFloater(c.x, CONFIG.groundY - 90, "CITY LOST", PALETTE.red);
+      game.shake = 22;
+      game.flash = 0.8;
+      Sound.cityLost();
+    }
+  }
+
+  for (const t of game.turrets) {
+    if (!t.alive) continue;
+    if (Math.abs(t.x - x) < CONFIG.turretRadius + radius * 0.5) {
+      t.alive = false;
+      destroyedSomething = true;
+      addParticles(t.x, CONFIG.groundY - 14, 44, PALETTE.cyan, [60, 300], [0.4, 1.0]);
+      addFloater(t.x, CONFIG.groundY - 70, "BATTERY DOWN", PALETTE.amber);
+      game.shake = Math.max(game.shake, 14);
+      Sound.cityLost();
+    }
+  }
+
+  if (!destroyedSomething) {
+    addParticles(x, y, 14, PALETTE.dim, [40, 180], [0.2, 0.6]);
+  }
+}
+
+function damageShip(ship, blast) {
+  ship.hp--;
+  ship.hitFlash = 1;
+  if (ship.hp > 0) {
+    addParticles(ship.x, ship.y, 8, ship.def.colour, [40, 180], [0.2, 0.5]);
+    return;
+  }
+
+  ship.alive = false;
+  blast.kills++;
+  const chain = blast.kills;
+  const points = ship.def.score * chain;
+  game.score += points;
+  addFloater(ship.x, ship.y, chain > 1 ? `${points}  x${chain}` : `${points}`, ship.def.colour);
+  addParticles(ship.x, ship.y, ship.type === "mother" ? 70 : 26, ship.def.colour, [60, 340], [0.3, 1.0]);
+  game.shake = Math.max(game.shake, ship.type === "mother" ? 12 : 4);
+  Sound.hit();
+
+  if (ship.type === "mother") {
+    // Motherships break apart into a cluster of scouts.
+    for (let i = 0; i < 3; i++) {
+      const child = makeShip("scout", {
+        x: clamp(ship.x + rand(-50, 50), 30, CONFIG.W - 30),
+        y: ship.y + rand(-10, 20),
+        pattern: "dive",
+      });
+      child.baseX = child.x;
+      game.ships.push(child);
+    }
+    addFloater(ship.x, ship.y - 34, "IT SPLITS!", PALETTE.violet);
+  }
+}
+
+function resolveCollisions() {
+  for (const bl of game.blasts) {
+    // Player blasts vaporise ships and incoming bombs.
+    for (const s of game.ships) {
+      if (!s.alive) continue;
+      const rr = bl.r + s.r;
+      if (dist2(bl.x, bl.y, s.x, s.y) <= rr * rr) damageShip(s, bl);
+    }
+    for (const bomb of game.bombs) {
+      if (!bomb.alive) continue;
+      const rr = bl.r + bomb.r;
+      if (dist2(bl.x, bl.y, bomb.x, bomb.y) <= rr * rr) {
+        bomb.alive = false;
+        game.score += CONFIG.scoreBombShotDown;
+        addParticles(bomb.x, bomb.y, 10, PALETTE.red, [40, 200], [0.2, 0.5]);
+      }
+    }
+  }
+  game.ships = game.ships.filter((s) => s.alive);
+  game.bombs = game.bombs.filter((b) => b.alive);
+}
+
+/* ------------------------------------------------------------------ */
+/* Rendering                                                           */
+/* ------------------------------------------------------------------ */
+
+function render() {
+  ctx.save();
+
+  if (game.shake > 0.2) {
+    ctx.translate(rand(-game.shake, game.shake), rand(-game.shake, game.shake));
+  }
+
+  // Background
+  ctx.fillStyle = "#04060b";
+  ctx.fillRect(-40, -40, CONFIG.W + 80, CONFIG.H + 80);
+
+  drawStars();
+  drawHorizon();
+  drawCities();
+  drawTurrets();
+  drawShips();
+  drawBombs();
+  drawBolts();
+  drawBlasts();
+  drawParticles();
+  drawFloaters();
+
+  ctx.restore();
+
+  drawHud();
+  drawOverlays();
+
+  if (game.flash > 0.01) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(0.5, game.flash * 0.5);
+    ctx.fillStyle = "#ff5a5a";
+    ctx.fillRect(0, 0, CONFIG.W, CONFIG.H);
+    ctx.restore();
+  }
+}
+
+function drawStars() {
+  ctx.save();
+  for (const s of game.stars) {
+    const a = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(s.tw));
+    ctx.globalAlpha = a;
+    ctx.fillStyle = "#9fe8ff";
+    ctx.fillRect(s.x, s.y, s.r, s.r);
+  }
+  ctx.restore();
+}
+
+function drawHorizon() {
+  const g = CONFIG.groundY;
+  glow(PALETTE.cyan, 2, 14, () => {
+    ctx.beginPath();
+    ctx.moveTo(0, g);
+    ctx.lineTo(CONFIG.W, g);
+    ctx.stroke();
+  });
+
+  // Perspective grid floor
+  ctx.save();
+  ctx.strokeStyle = "rgba(53,247,255,0.14)";
+  ctx.lineWidth = 1;
+  for (let i = -14; i <= 14; i++) {
+    ctx.beginPath();
+    ctx.moveTo(CONFIG.W / 2 + i * 44, g);
+    ctx.lineTo(CONFIG.W / 2 + i * 300, CONFIG.H + 10);
+    ctx.stroke();
+  }
+  let y = g;
+  let step = 5;
+  while (y < CONFIG.H) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(CONFIG.W, y);
+    ctx.stroke();
+    y += step;
+    step *= 1.45;
+  }
+  ctx.restore();
+}
+
+function drawCities() {
+  for (const c of game.cities) {
+    if (c.alive) {
+      glow(PALETTE.green, 2, 10, () => {
+        for (const b of c.buildings) {
+          ctx.strokeRect(b.x, CONFIG.groundY - b.h, b.w, b.h);
+        }
+      });
+      // Window lights
+      ctx.save();
+      ctx.fillStyle = "rgba(77,255,143,0.55)";
+      for (const b of c.buildings) {
+        if (!b.lit) continue;
+        for (let wy = CONFIG.groundY - b.h + 7; wy < CONFIG.groundY - 6; wy += 9) {
+          for (let wx = b.x + 4; wx < b.x + b.w - 4; wx += 8) {
+            if (((wx * 7 + wy * 13) | 0) % 3 === 0) ctx.fillRect(wx, wy, 3, 3);
+          }
+        }
+      }
+      ctx.restore();
+    } else {
+      // Rubble
+      const rng = makeRng(c.rubbleSeed);
+      glow(PALETTE.red, 2, 8, () => {
+        ctx.globalAlpha = 0.7;
+        ctx.beginPath();
+        let x = c.x - CONFIG.cityWidth / 2;
+        ctx.moveTo(x, CONFIG.groundY);
+        while (x < c.x + CONFIG.cityWidth / 2) {
+          x += 10 + rng() * 12;
+          ctx.lineTo(x, CONFIG.groundY - rng() * 16);
+        }
+        ctx.lineTo(c.x + CONFIG.cityWidth / 2, CONFIG.groundY);
+        ctx.stroke();
+      });
+    }
+  }
+}
+
+function drawTurrets() {
+  for (const t of game.turrets) {
+    const base = t.y;
+    if (!t.alive) {
+      glow(PALETTE.red, 2, 6, () => {
+        ctx.globalAlpha = 0.5;
+        poly([[t.x - 22, base], [t.x - 8, base - 10], [t.x + 10, base - 4], [t.x + 22, base]]);
+        ctx.stroke();
+      });
+      continue;
+    }
+
+    const empty = t.ammo <= 0;
+    const colour = empty ? PALETTE.dim : PALETTE.cyan;
+    const recoil = t.recoil * 6;
+
+    glow(colour, 2.4, empty ? 4 : 14, () => {
+      // Base
+      poly([[t.x - 24, base], [t.x - 14, base - 16], [t.x + 14, base - 16], [t.x + 24, base]]);
+      ctx.stroke();
+      // Turret dome
+      ctx.beginPath();
+      ctx.arc(t.x, base - 16, 11, Math.PI, 0);
+      ctx.stroke();
+      // Barrel
+      const bx = t.x + Math.cos(t.angle) * (10 - recoil);
+      const by = base - 18 + Math.sin(t.angle) * (10 - recoil);
+      const ex = t.x + Math.cos(t.angle) * (CONFIG.turretRadius + 6 - recoil);
+      const ey = base - 18 + Math.sin(t.angle) * (CONFIG.turretRadius + 6 - recoil);
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+    });
+
+    // Aim guide line out to the cursor
+    if (!empty && (game.state === STATE.PLAYING || game.state === STATE.WAVEBREAK) && !game.paused) {
+      ctx.save();
+      ctx.globalAlpha = 0.1;
+      ctx.strokeStyle = PALETTE.cyan;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([6, 10]);
+      ctx.beginPath();
+      ctx.moveTo(t.x, base - 18);
+      ctx.lineTo(game.aim.x, game.aim.y);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Ammo pips
+    const pips = t.ammo;
+    ctx.save();
+    ctx.fillStyle = empty ? PALETTE.red : PALETTE.cyan;
+    ctx.shadowColor = ctx.fillStyle;
+    ctx.shadowBlur = 6;
+    for (let i = 0; i < pips; i++) {
+      const col = i % 6;
+      const row = Math.floor(i / 6);
+      ctx.fillRect(t.x - 17 + col * 6, base + 8 + row * 6, 4, 4);
+    }
+    ctx.restore();
+  }
+}
+
+function drawShips() {
+  for (const s of game.ships) {
+    const colour = s.hitFlash > 0 ? PALETTE.white : s.def.colour;
+    ctx.save();
+    ctx.translate(s.x, s.y);
+    glow(colour, 2.2, 14, () => {
+      if (s.type === "scout") {
+        ctx.rotate(Math.sin(game.time * 3 + s.phase) * 0.12);
+        poly([[0, 13], [-13, -6], [-5, -10], [0, -4], [5, -10], [13, -6]]);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, -1, 3.2, 0, TAU);
+        ctx.stroke();
+      } else if (s.type === "bomber") {
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 20, 8, 0, 0, TAU);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, -4, 8, Math.PI, 0);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(-20, 2); ctx.lineTo(-27, 9);
+        ctx.moveTo(20, 2);  ctx.lineTo(27, 9);
+        ctx.stroke();
+        for (let i = -2; i <= 2; i++) {
+          ctx.beginPath();
+          ctx.arc(i * 7, 6, 1.8, 0, TAU);
+          ctx.stroke();
+        }
+      } else {
+        const pulse = 1 + Math.sin(game.time * 2.5 + s.phase) * 0.05;
+        ctx.scale(pulse, pulse);
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 34, 13, 0, 0, TAU);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.ellipse(0, -2, 18, 16, 0, Math.PI, 0);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(-34, 0); ctx.lineTo(34, 0);
+        ctx.stroke();
+        for (let i = 0; i < 6; i++) {
+          const a = (i / 6) * TAU + game.time * 0.9;
+          ctx.beginPath();
+          ctx.arc(Math.cos(a) * 26, 6 + Math.sin(a) * 4, 2.4, 0, TAU);
+          ctx.stroke();
+        }
+        // Damage readout
+        ctx.globalAlpha = 0.85;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(-20, -22);
+        ctx.lineTo(-20 + 40 * (s.hp / s.def.hp), -22);
+        ctx.stroke();
+      }
+    });
+    ctx.restore();
+  }
+}
+
+function drawBombs() {
+  for (const b of game.bombs) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(255,59,59,0.5)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    for (let i = 0; i < b.trail.length; i++) {
+      const p = b.trail[i];
+      if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    glow(PALETTE.red, 2, 12, () => {
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, TAU);
+      ctx.fill();
+      ctx.globalAlpha = 0.6;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r + 3 + Math.sin(game.time * 18) * 1.6, 0, TAU);
+      ctx.stroke();
+    });
+  }
+}
+
+function drawBolts() {
+  for (const b of game.bolts) {
+    glow(PALETTE.cyan, 2, 16, () => {
+      ctx.beginPath();
+      ctx.moveTo(b.ox, b.oy);
+      ctx.lineTo(b.x, b.y);
+      ctx.globalAlpha = 0.5;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, CONFIG.boltRadius, 0, TAU);
+      ctx.fill();
+    });
+    // Target reticle
+    ctx.save();
+    ctx.globalAlpha = 0.5;
+    ctx.strokeStyle = PALETTE.cyan;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(b.tx - 7, b.ty); ctx.lineTo(b.tx + 7, b.ty);
+    ctx.moveTo(b.tx, b.ty - 7); ctx.lineTo(b.tx, b.ty + 7);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawBlasts() {
+  for (const b of game.blasts) {
+    const colour = b.friendly ? PALETTE.cyan : PALETTE.red;
+    const t = b.r / b.max;
+    ctx.save();
+    ctx.globalAlpha = 0.18 * (1 - t * 0.4);
+    ctx.fillStyle = colour;
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+
+    glow(b.friendly ? PALETTE.white : PALETTE.amber, 2.5, 24, () => {
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, TAU);
+      ctx.stroke();
+    });
+    glow(colour, 1.5, 14, () => {
+      ctx.globalAlpha = 0.8;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r * 0.62, 0, TAU);
+      ctx.stroke();
+    });
+  }
+}
+
+function drawParticles() {
+  ctx.save();
+  for (const p of game.particles) {
+    ctx.globalAlpha = clamp(p.life / p.maxLife, 0, 1);
+    ctx.fillStyle = p.colour;
+    ctx.fillRect(p.x, p.y, p.size, p.size);
+  }
+  ctx.restore();
+}
+
+function drawFloaters() {
+  for (const f of game.floaters) {
+    ctx.save();
+    ctx.globalAlpha = clamp(f.life / f.maxLife, 0, 1);
+    text(f.str, f.x, f.y, { size: 18, colour: f.colour, align: "center", blur: 10 });
+    ctx.restore();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* HUD and overlays                                                    */
+/* ------------------------------------------------------------------ */
+
+function drawHud() {
+  if (game.state === STATE.ATTRACT) return;
+
+  text(`SCORE ${String(game.score).padStart(6, "0")}`, 24, 38, { size: 22, colour: PALETTE.cyan });
+  text(`HI ${String(game.highScore).padStart(6, "0")}`, CONFIG.W / 2, 38, { size: 22, colour: PALETTE.amber, align: "center" });
+  text(`WAVE ${String(game.wave).padStart(2, "0")}`, CONFIG.W - 24, 38, { size: 22, colour: PALETTE.green, align: "right" });
+
+  // City status indicators
+  const alive = game.cities.filter((c) => c.alive).length;
+  text("CITIES", 24, 66, { size: 14, colour: PALETTE.dim, blur: 0 });
+  for (let i = 0; i < game.cities.length; i++) {
+    const on = game.cities[i].alive;
+    ctx.save();
+    ctx.strokeStyle = on ? PALETTE.green : PALETTE.red;
+    ctx.shadowColor = ctx.strokeStyle;
+    ctx.shadowBlur = on ? 8 : 0;
+    ctx.lineWidth = 2;
+    ctx.globalAlpha = on ? 1 : 0.4;
+    ctx.strokeRect(96 + i * 16, 55, 10, 12);
+    ctx.restore();
+  }
+
+  const totalAmmo = game.turrets.reduce((s, t) => s + (t.alive ? t.ammo : 0), 0);
+  text(`CHARGE ${totalAmmo}`, CONFIG.W - 24, 66, {
+    size: 14,
+    colour: totalAmmo === 0 ? PALETTE.red : PALETTE.dim,
+    align: "right",
+    blur: totalAmmo === 0 ? 8 : 0,
+  });
+
+  if (alive === 1 && game.state === STATE.PLAYING) {
+    const a = 0.5 + 0.5 * Math.sin(game.time * 6);
+    ctx.save();
+    ctx.globalAlpha = a;
+    text("LAST CITY", CONFIG.W / 2, 92, { size: 16, colour: PALETTE.red, align: "center" });
+    ctx.restore();
+  }
+
+  text("P PAUSE   M MUTE" + (Sound.muted ? "  [MUTED]" : ""), CONFIG.W / 2, CONFIG.H - 14, {
+    size: 12, colour: PALETTE.dim, align: "center", blur: 0, weight: "normal",
+  });
+}
+
+function dimScreen(alpha = 0.72) {
+  ctx.save();
+  ctx.fillStyle = `rgba(2,4,8,${alpha})`;
+  ctx.fillRect(0, 0, CONFIG.W, CONFIG.H);
+  ctx.restore();
+}
+
+function drawOverlays() {
+  if (game.state === STATE.ATTRACT) {
+    dimScreen(0.55);
+    const bob = Math.sin(game.time * 1.6) * 6;
+
+    text("LASER", CONFIG.W / 2, 240 + bob, { size: 96, colour: PALETTE.cyan, align: "center", blur: 30 });
+    text("DEFENCE", CONFIG.W / 2, 330 + bob, { size: 96, colour: PALETTE.magenta, align: "center", blur: 30 });
+
+    ctx.save();
+    ctx.globalAlpha = 0.5 + 0.5 * Math.sin(game.time * 3.4);
+    text("CLICK OR PRESS SPACE TO DEFEND", CONFIG.W / 2, 420, { size: 24, colour: PALETTE.white, align: "center" });
+    ctx.restore();
+
+    text("MOVE MOUSE TO AIM ALL BATTERIES", CONFIG.W / 2, 486, { size: 16, colour: PALETTE.dim, align: "center", blur: 0 });
+    text("CLICK TO FIRE - BLASTS DESTROY ANYTHING THEY TOUCH", CONFIG.W / 2, 512, { size: 16, colour: PALETTE.dim, align: "center", blur: 0 });
+    text("PROTECT ALL THREE CITIES", CONFIG.W / 2, 538, { size: 16, colour: PALETTE.dim, align: "center", blur: 0 });
+
+    if (game.highScore > 0) {
+      text(`HIGH SCORE  ${String(game.highScore).padStart(6, "0")}`, CONFIG.W / 2, 592, {
+        size: 20, colour: PALETTE.amber, align: "center",
+      });
+    }
+    return;
+  }
+
+  if (game.state === STATE.WAVEBREAK) {
+    ctx.save();
+    ctx.globalAlpha = clamp(game.breakTimer / CONFIG.waveBreakTime, 0, 1) * 0.9 + 0.1;
+    const lines = game.bonusLines;
+    const top = 230;
+    text(lines[0], CONFIG.W / 2, top, { size: 46, colour: PALETTE.green, align: "center" });
+    for (let i = 1; i < lines.length; i++) {
+      text(lines[i], CONFIG.W / 2, top + 54 + (i - 1) * 32, { size: 20, colour: PALETTE.amber, align: "center" });
+    }
+    text(`WAVE ${game.wave + 1} INCOMING`, CONFIG.W / 2, top + 54 + lines.length * 32 + 24, {
+      size: 24, colour: PALETTE.cyan, align: "center",
+    });
+    ctx.restore();
+  }
+
+  if (game.paused) {
+    dimScreen(0.7);
+    text("PAUSED", CONFIG.W / 2, CONFIG.H / 2 - 10, { size: 64, colour: PALETTE.cyan, align: "center" });
+    text("PRESS P OR CLICK TO RESUME", CONFIG.W / 2, CONFIG.H / 2 + 40, { size: 20, colour: PALETTE.dim, align: "center", blur: 0 });
+  }
+
+  if (game.state === STATE.GAMEOVER) {
+    dimScreen(0.68);
+    text("ALL CITIES LOST", CONFIG.W / 2, 268, { size: 64, colour: PALETTE.red, align: "center", blur: 26 });
+    text(`FINAL SCORE  ${String(game.score).padStart(6, "0")}`, CONFIG.W / 2, 346, { size: 30, colour: PALETTE.cyan, align: "center" });
+    text(`WAVES SURVIVED  ${game.wave}`, CONFIG.W / 2, 390, { size: 22, colour: PALETTE.green, align: "center" });
+
+    if (game.score >= game.highScore && game.score > 0) {
+      ctx.save();
+      ctx.globalAlpha = 0.5 + 0.5 * Math.sin(game.time * 7);
+      text("NEW HIGH SCORE", CONFIG.W / 2, 440, { size: 28, colour: PALETTE.amber, align: "center" });
+      ctx.restore();
+    } else {
+      text(`HIGH SCORE  ${String(game.highScore).padStart(6, "0")}`, CONFIG.W / 2, 440, {
+        size: 22, colour: PALETTE.amber, align: "center",
+      });
+    }
+
+    if (game.idleTimer > 1.0) {
+      ctx.save();
+      ctx.globalAlpha = 0.5 + 0.5 * Math.sin(game.time * 3.4);
+      text("CLICK OR PRESS SPACE TO PLAY AGAIN", CONFIG.W / 2, 520, { size: 22, colour: PALETTE.white, align: "center" });
+      ctx.restore();
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Main loop - fixed timestep with interpolation-free rendering        */
+/* ------------------------------------------------------------------ */
+
+const STEP = 1 / 120;
+let accumulator = 0;
+let lastTime = 0;
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (!lastTime) lastTime = now;
+  let delta = (now - lastTime) / 1000;
+  lastTime = now;
+  // A long stall (tab switch, GC) shouldn't fast-forward the simulation.
+  if (delta > 0.25) delta = 0.25;
+  accumulator += delta;
+
+  let steps = 0;
+  while (accumulator >= STEP && steps < 8) {
+    update(STEP);
+    accumulator -= STEP;
+    steps++;
+  }
+  if (steps === 8) accumulator = 0;
+
+  render();
+}
+
+/* ------------------------------------------------------------------ */
+/* Boot                                                                */
+/* ------------------------------------------------------------------ */
+
+loadHighScore();
+resize();
+makeStars();
+game.cities = CONFIG.cityXs.map(makeCity);
+game.turrets = CONFIG.turretXs.map(makeTurret);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

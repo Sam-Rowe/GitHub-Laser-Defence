@@ -7,6 +7,10 @@ step, no dependencies, no network access required.
 
 ## Running it
 
+Live deployed to public GitHub pages - https://sam-rowe.github.io/GitHub-Laser-Defence/
+
+Or run it locally in a browser.
+
 Open `index.html` in any modern browser (double-click it, or drag it onto a
 browser window). That's it.
 

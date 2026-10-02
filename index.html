@@ -5,11 +5,36 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover">
 <title>LASER DEFENCE</title>
 <style>
+  :root {
+    color-scheme: dark;
+    --page: #000;
+    --stage: #0a0a18;
+    --panel: #04060b;
+    --ink: #e8fbff;
+    --accent: #35f7ff;
+    --halo: #35f7ff;
+    --controls-height: 64px;
+    --scanline-opacity: 0.04;
+    --vignette-opacity: 0.04;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme]) {
+      color-scheme: light;
+      --page: #f5eddf;
+      --stage: #e5d6ed;
+      --panel: #fff7e9;
+      --ink: #252039;
+      --accent: #00616b;
+      --halo: #a62968;
+      --scanline-opacity: 0.035;
+      --vignette-opacity: 0.04;
+    }
+  }
   html, body {
     margin: 0;
     padding: 0;
     height: 100%;
-    background: #000;
+    background: var(--page);
     overflow: hidden;
     touch-action: none;
     -webkit-user-select: none;
@@ -18,21 +43,74 @@
   }
   #stage {
     position: fixed;
-    inset: 0;
+    inset: var(--controls-height) 0 0;
     display: flex;
     align-items: center;
     justify-content: center;
     background:
-      radial-gradient(ellipse at 50% 40%, #0a0a18 0%, #000 70%);
+      radial-gradient(ellipse at 50% 40%, var(--stage) 0%, var(--page) 70%);
   }
   canvas {
     display: block;
     image-rendering: optimizeSpeed;
-    box-shadow: 0 0 60px rgba(0, 255, 200, 0.12);
+    box-shadow: 0 0 45px color-mix(in srgb, var(--halo) 12%, transparent);
+  }
+  #appearance {
+    position: fixed;
+    inset: 0 0 auto;
+    box-sizing: border-box;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px 18px;
+    padding: max(6px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 6px max(12px, env(safe-area-inset-left));
+    border-bottom: 2px solid var(--accent);
+    background: var(--panel);
+    color: var(--ink);
+    font: bold 14px "Courier New", ui-monospace, monospace;
+    cursor: default;
+    touch-action: manipulation;
+  }
+  #appearance label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 44px;
+  }
+  #brightness {
+    min-height: 44px;
+    padding: 6px;
+    border: 2px solid var(--accent);
+    border-radius: 0;
+    background: var(--panel);
+    color: var(--ink);
+    font: inherit;
+    cursor: pointer;
+  }
+  #colour-blind {
+    width: 22px;
+    height: 22px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  #appearance :focus-visible {
+    outline: 3px solid var(--ink);
+    outline-offset: 3px;
+  }
+  #preference-status {
+    flex-basis: 100%;
+    text-align: center;
+    font-size: 12px;
+  }
+  #preference-status:empty { display: none; }
+  @media (max-width: 480px) {
+    :root { --controls-height: 110px; }
+    #appearance { gap: 2px 12px; font-size: 12px; }
   }
   /* CRT scanline + vignette overlay sits above the canvas */
   #crt {
-    position: fixed;
+    position: absolute;
     inset: 0;
     pointer-events: none;
     background:
@@ -40,19 +118,21 @@
         to bottom,
         rgba(0, 0, 0, 0) 0px,
         rgba(0, 0, 0, 0) 2px,
-        rgba(0, 0, 0, 0.22) 3px,
-        rgba(0, 0, 0, 0.22) 4px
+        #000 3px,
+        #000 4px
       );
     mix-blend-mode: multiply;
+    opacity: var(--scanline-opacity);
   }
   #vig {
-    position: fixed;
+    position: absolute;
     inset: 0;
     pointer-events: none;
-    background: radial-gradient(ellipse at center, rgba(0,0,0,0) 55%, rgba(0,0,0,0.75) 100%);
+    background: radial-gradient(ellipse at center, transparent 55%, #000 100%);
+    opacity: var(--vignette-opacity);
   }
   #noscript {
-    color: #0ff;
+    color: var(--ink);
     font: 16px monospace;
     text-align: center;
     padding-top: 40vh;
@@ -60,9 +140,22 @@
 </style>
 </head>
 <body>
-<div id="stage"><canvas id="game"></canvas></div>
-<div id="crt"></div>
-<div id="vig"></div>
+<div id="appearance" role="group" aria-label="Appearance settings">
+  <label for="brightness">THEME
+    <select id="brightness">
+      <option value="system">System</option>
+      <option value="light">Light</option>
+      <option value="dark">Dark</option>
+    </select>
+  </label>
+  <label for="colour-blind"><input id="colour-blind" type="checkbox"> Colour-blind-friendly</label>
+  <span id="preference-status" role="status"></span>
+</div>
+<div id="stage">
+  <canvas id="game"></canvas>
+  <div id="crt"></div>
+  <div id="vig"></div>
+</div>
 <noscript><div id="noscript">JavaScript is required to play LASER DEFENCE.</div></noscript>
 
 <script>
@@ -116,15 +209,107 @@ const CONFIG = {
 };
 
 const PALETTE = {
-  cyan:    "#35f7ff",
-  green:   "#4dff8f",
-  magenta: "#ff3fd0",
-  amber:   "#ffb01f",
-  red:     "#ff3b3b",
-  violet:  "#9d6bff",
-  white:   "#e8fbff",
-  dim:     "#1d4a52",
+  cyan: "cyan", green: "green", magenta: "magenta", amber: "amber",
+  red: "red", violet: "violet", white: "white", dim: "dim",
 };
+
+const THEMES = {
+  dark: {
+    background: "#04060b", page: "#000000", stage: "#0a0a18",
+    cyan: "#35f7ff", green: "#4dff8f", magenta: "#ff3fd0", amber: "#ffb01f",
+    red: "#ff9090", violet: "#b18aff", white: "#e8fbff", dim: "#94b7bf",
+    star: "#9fe8ff", scanlines: 0.04, vignette: 0.04, glow: 1, textAlpha: 0.75,
+  },
+  light: {
+    background: "#fff7e9", page: "#f5eddf", stage: "#e5d6ed",
+    cyan: "#00616b", green: "#22613b", magenta: "#a62968", amber: "#805000",
+    red: "#a72b32", violet: "#633ca0", white: "#252039", dim: "#555163",
+    star: "#5b637c", scanlines: 0.035, vignette: 0.04, glow: 0.12, textAlpha: 0.9,
+  },
+  "dark-accessible": {
+    background: "#04060b", page: "#000000", stage: "#101725",
+    cyan: "#73cfff", green: "#b9e5ff", magenta: "#ffbf69", amber: "#ffe29a",
+    red: "#ffab55", violet: "#e6c6ff", white: "#ffffff", dim: "#afbecd",
+    star: "#9faebe", scanlines: 0, vignette: 0, glow: 0, textAlpha: 1,
+  },
+  "light-accessible": {
+    background: "#fff7e9", page: "#f5eddf", stage: "#dae5ee",
+    cyan: "#005a91", green: "#234766", magenta: "#884400", amber: "#735000",
+    red: "#903e00", violet: "#593581", white: "#182532", dim: "#475462",
+    star: "#5b637c", scanlines: 0, vignette: 0, glow: 0, textAlpha: 1,
+  },
+};
+
+const appearanceControls = document.getElementById("appearance");
+const brightnessControl = document.getElementById("brightness");
+const colourBlindControl = document.getElementById("colour-blind");
+const preferenceStatus = document.getElementById("preference-status");
+const systemAppearance = window.matchMedia("(prefers-color-scheme: dark)");
+const appearance = { brightness: "system", colourBlind: false };
+let activeTheme;
+
+function loadAppearance() {
+  try {
+    const saved = window.localStorage.getItem("laserDefence.appearance");
+    if (!saved) return;
+    const value = JSON.parse(saved);
+    if (!value || !["system", "light", "dark"].includes(value.brightness) ||
+        typeof value.colourBlind !== "boolean") {
+      throw new Error("Invalid appearance preferences");
+    }
+    appearance.brightness = value.brightness;
+    appearance.colourBlind = value.colourBlind;
+  } catch (error) {
+    console.warn("Could not load LASER DEFENCE appearance preferences.", error);
+    preferenceStatus.textContent = "Saved settings unavailable. Using system theme.";
+  }
+}
+
+function applyAppearance() {
+  const brightness = appearance.brightness === "system" ?
+    (systemAppearance.matches ? "dark" : "light") : appearance.brightness;
+  const name = brightness + (appearance.colourBlind ? "-accessible" : "");
+  activeTheme = THEMES[name];
+  const root = document.documentElement;
+  root.dataset.theme = name;
+  root.style.colorScheme = brightness;
+  for (const [property, role] of Object.entries({
+    "--page": "page", "--stage": "stage", "--panel": "background",
+    "--ink": "white", "--accent": "cyan", "--halo": "magenta",
+    "--scanline-opacity": "scanlines", "--vignette-opacity": "vignette",
+  })) root.style.setProperty(property, activeTheme[role]);
+  brightnessControl.value = appearance.brightness;
+  colourBlindControl.checked = appearance.colourBlind;
+}
+
+function saveAppearance() {
+  try {
+    window.localStorage.setItem("laserDefence.appearance", JSON.stringify(appearance));
+    preferenceStatus.textContent = "";
+  } catch (error) {
+    console.warn("Could not save LASER DEFENCE appearance preferences.", error);
+    preferenceStatus.textContent = "Settings apply now, but cannot be saved in this browser.";
+  }
+}
+
+brightnessControl.addEventListener("change", () => {
+  appearance.brightness = brightnessControl.value;
+  applyAppearance();
+  saveAppearance();
+});
+colourBlindControl.addEventListener("change", () => {
+  appearance.colourBlind = colourBlindControl.checked;
+  applyAppearance();
+  saveAppearance();
+});
+systemAppearance.addEventListener("change", () => {
+  if (appearance.brightness === "system") applyAppearance();
+});
+
+// Keep semantic roles in ships and effects so live objects change theme too.
+const resolveColour = (role) => activeTheme[role];
+loadAppearance();
+applyAppearance();
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -235,8 +420,10 @@ const ctx = canvas.getContext("2d", { alpha: false });
 let viewScale = 1;
 
 function resize() {
+  document.documentElement.style.setProperty("--controls-height", appearanceControls.getBoundingClientRect().height + "px");
+  const stage = document.getElementById("stage").getBoundingClientRect();
   const dpr = clamp(window.devicePixelRatio || 1, 1, 2);
-  const scale = Math.min(window.innerWidth / CONFIG.W, window.innerHeight / CONFIG.H);
+  const scale = Math.max(0.001, Math.min(stage.width / CONFIG.W, stage.height / CONFIG.H));
   viewScale = scale;
   canvas.style.width = Math.floor(CONFIG.W * scale) + "px";
   canvas.style.height = Math.floor(CONFIG.H * scale) + "px";
@@ -247,6 +434,7 @@ function resize() {
   ctx.lineCap = "round";
 }
 window.addEventListener("resize", resize);
+new ResizeObserver(resize).observe(appearanceControls);
 
 /* ------------------------------------------------------------------ */
 /* Drawing helpers                                                     */
@@ -254,11 +442,12 @@ window.addEventListener("resize", resize);
 
 function glow(colour, width, blur, fn) {
   ctx.save();
+  colour = resolveColour(colour);
   ctx.strokeStyle = colour;
   ctx.fillStyle = colour;
   ctx.lineWidth = width;
   ctx.shadowColor = colour;
-  ctx.shadowBlur = blur;
+  ctx.shadowBlur = blur * activeTheme.glow;
   fn();
   ctx.restore();
 }
@@ -272,14 +461,19 @@ function poly(points, close = true) {
 
 function text(str, x, y, { size = 20, colour = PALETTE.cyan, align = "left", blur = 12, weight = "bold" } = {}) {
   ctx.save();
+  colour = resolveColour(colour);
   ctx.font = `${weight} ${size}px "Courier New", ui-monospace, monospace`;
   ctx.textAlign = align;
   ctx.textBaseline = "alphabetic";
   ctx.fillStyle = colour;
   ctx.shadowColor = colour;
-  ctx.shadowBlur = blur;
+  ctx.shadowBlur = blur * activeTheme.glow;
   ctx.fillText(str, x, y);
   ctx.restore();
+}
+
+function textPulse(frequency) {
+  return activeTheme.textAlpha + (1 - activeTheme.textAlpha) * (0.5 + 0.5 * Math.sin(game.time * frequency));
 }
 
 /* ------------------------------------------------------------------ */
@@ -598,12 +792,14 @@ function toGameCoords(clientX, clientY) {
 }
 
 function onPointerMove(e) {
+  if (e.target instanceof Element && e.target.closest("#appearance")) return;
   const p = toGameCoords(e.clientX, e.clientY);
   game.aim.x = p.x;
   game.aim.y = p.y;
 }
 
 function onPointerDown(e) {
+  if (e.target instanceof Element && e.target.closest("#appearance")) return;
   Sound.init();
   Sound.resume();
   const p = toGameCoords(e.clientX, e.clientY);
@@ -623,17 +819,20 @@ window.addEventListener("mousemove", onPointerMove, { passive: true });
 window.addEventListener("mousedown", onPointerDown);
 
 window.addEventListener("touchstart", (e) => {
+  if (e.target instanceof Element && e.target.closest("#appearance")) return;
   e.preventDefault();
   const t = e.changedTouches[0];
   onPointerDown({ clientX: t.clientX, clientY: t.clientY });
 }, { passive: false });
 
 window.addEventListener("touchmove", (e) => {
+  if (e.target instanceof Element && e.target.closest("#appearance")) return;
   const t = e.changedTouches[0];
   onPointerMove({ clientX: t.clientX, clientY: t.clientY });
 }, { passive: true });
 
 window.addEventListener("keydown", (e) => {
+  if (e.target instanceof Element && e.target.closest("#appearance")) return;
   const k = e.key.toLowerCase();
   if (k === "p" || k === "escape") {
     if (game.state === STATE.PLAYING || game.state === STATE.WAVEBREAK) {
@@ -1010,7 +1209,7 @@ function render() {
   }
 
   // Background
-  ctx.fillStyle = "#04060b";
+  ctx.fillStyle = activeTheme.background;
   ctx.fillRect(-40, -40, CONFIG.W + 80, CONFIG.H + 80);
 
   drawStars();
@@ -1029,10 +1228,10 @@ function render() {
   drawHud();
   drawOverlays();
 
-  if (game.flash > 0.01) {
+  if (game.flash > 0.01 && !appearance.colourBlind) {
     ctx.save();
     ctx.globalAlpha = Math.min(0.5, game.flash * 0.5);
-    ctx.fillStyle = "#ff5a5a";
+    ctx.fillStyle = resolveColour(PALETTE.red);
     ctx.fillRect(0, 0, CONFIG.W, CONFIG.H);
     ctx.restore();
   }
@@ -1043,7 +1242,7 @@ function drawStars() {
   for (const s of game.stars) {
     const a = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(s.tw));
     ctx.globalAlpha = a;
-    ctx.fillStyle = "#9fe8ff";
+    ctx.fillStyle = activeTheme.star;
     ctx.fillRect(s.x, s.y, s.r, s.r);
   }
   ctx.restore();
@@ -1060,7 +1259,8 @@ function drawHorizon() {
 
   // Perspective grid floor
   ctx.save();
-  ctx.strokeStyle = "rgba(53,247,255,0.14)";
+  ctx.strokeStyle = resolveColour(PALETTE.cyan);
+  ctx.globalAlpha = 0.14;
   ctx.lineWidth = 1;
   for (let i = -14; i <= 14; i++) {
     ctx.beginPath();
@@ -1091,7 +1291,8 @@ function drawCities() {
       });
       // Window lights
       ctx.save();
-      ctx.fillStyle = "rgba(77,255,143,0.55)";
+      ctx.fillStyle = resolveColour(PALETTE.green);
+      ctx.globalAlpha = 0.55;
       for (const b of c.buildings) {
         if (!b.lit) continue;
         for (let wy = CONFIG.groundY - b.h + 7; wy < CONFIG.groundY - 6; wy += 9) {
@@ -1105,7 +1306,7 @@ function drawCities() {
       // Rubble
       const rng = makeRng(c.rubbleSeed);
       glow(PALETTE.red, 2, 8, () => {
-        ctx.globalAlpha = 0.7;
+        ctx.globalAlpha = appearance.colourBlind ? 1 : 0.85;
         ctx.beginPath();
         let x = c.x - CONFIG.cityWidth / 2;
         ctx.moveTo(x, CONFIG.groundY);
@@ -1116,6 +1317,9 @@ function drawCities() {
         ctx.lineTo(c.x + CONFIG.cityWidth / 2, CONFIG.groundY);
         ctx.stroke();
       });
+      if (appearance.colourBlind) {
+        text("LOST", c.x, CONFIG.groundY - 24, { size: 14, colour: PALETTE.red, align: "center", blur: 0 });
+      }
     }
   }
 }
@@ -1125,10 +1329,13 @@ function drawTurrets() {
     const base = t.y;
     if (!t.alive) {
       glow(PALETTE.red, 2, 6, () => {
-        ctx.globalAlpha = 0.5;
+        ctx.globalAlpha = appearance.colourBlind ? 1 : 0.85;
         poly([[t.x - 22, base], [t.x - 8, base - 10], [t.x + 10, base - 4], [t.x + 22, base]]);
         ctx.stroke();
       });
+      if (appearance.colourBlind) {
+        text("DOWN", t.x, base - 30, { size: 14, colour: PALETTE.red, align: "center", blur: 0 });
+      }
       continue;
     }
 
@@ -1137,6 +1344,7 @@ function drawTurrets() {
     const recoil = t.recoil * 6;
 
     glow(colour, 2.4, empty ? 4 : 14, () => {
+      if (appearance.colourBlind && empty) ctx.setLineDash([4, 4]);
       // Base
       poly([[t.x - 24, base], [t.x - 14, base - 16], [t.x + 14, base - 16], [t.x + 24, base]]);
       ctx.stroke();
@@ -1160,7 +1368,7 @@ function drawTurrets() {
     if (!empty && (game.state === STATE.PLAYING || game.state === STATE.WAVEBREAK) && !game.paused) {
       ctx.save();
       ctx.globalAlpha = 0.1;
-      ctx.strokeStyle = PALETTE.cyan;
+      ctx.strokeStyle = resolveColour(PALETTE.cyan);
       ctx.lineWidth = 1;
       ctx.setLineDash([6, 10]);
       ctx.beginPath();
@@ -1173,15 +1381,18 @@ function drawTurrets() {
     // Ammo pips
     const pips = t.ammo;
     ctx.save();
-    ctx.fillStyle = empty ? PALETTE.red : PALETTE.cyan;
+    ctx.fillStyle = resolveColour(empty ? PALETTE.red : PALETTE.cyan);
     ctx.shadowColor = ctx.fillStyle;
-    ctx.shadowBlur = 6;
+    ctx.shadowBlur = 6 * activeTheme.glow;
     for (let i = 0; i < pips; i++) {
       const col = i % 6;
       const row = Math.floor(i / 6);
       ctx.fillRect(t.x - 17 + col * 6, base + 8 + row * 6, 4, 4);
     }
     ctx.restore();
+    if (appearance.colourBlind && empty) {
+      text("EMPTY", t.x, base - 48, { size: 14, colour: PALETTE.white, align: "center", blur: 0 });
+    }
   }
 }
 
@@ -1248,7 +1459,9 @@ function drawShips() {
 function drawBombs() {
   for (const b of game.bombs) {
     ctx.save();
-    ctx.strokeStyle = "rgba(255,59,59,0.5)";
+    ctx.strokeStyle = resolveColour(PALETTE.red);
+    ctx.globalAlpha = 0.5;
+    if (appearance.colourBlind) ctx.setLineDash([3, 5]);
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     for (let i = 0; i < b.trail.length; i++) {
@@ -1259,6 +1472,12 @@ function drawBombs() {
     ctx.restore();
 
     glow(PALETTE.red, 2, 12, () => {
+      if (appearance.colourBlind) {
+        poly([[b.x, b.y - b.r - 2], [b.x + b.r + 2, b.y],
+          [b.x, b.y + b.r + 2], [b.x - b.r - 2, b.y]]);
+        ctx.fill();
+        return;
+      }
       ctx.beginPath();
       ctx.arc(b.x, b.y, b.r, 0, TAU);
       ctx.fill();
@@ -1285,8 +1504,8 @@ function drawBolts() {
     });
     // Target reticle
     ctx.save();
-    ctx.globalAlpha = 0.5;
-    ctx.strokeStyle = PALETTE.cyan;
+    ctx.globalAlpha = appearance.colourBlind ? 1 : 0.75;
+    ctx.strokeStyle = resolveColour(PALETTE.cyan);
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(b.tx - 7, b.ty); ctx.lineTo(b.tx + 7, b.ty);
@@ -1302,19 +1521,20 @@ function drawBlasts() {
     const t = b.r / b.max;
     ctx.save();
     ctx.globalAlpha = 0.18 * (1 - t * 0.4);
-    ctx.fillStyle = colour;
+    ctx.fillStyle = resolveColour(colour);
     ctx.beginPath();
     ctx.arc(b.x, b.y, b.r, 0, TAU);
     ctx.fill();
     ctx.restore();
 
     glow(b.friendly ? PALETTE.white : PALETTE.amber, 2.5, 24, () => {
+      if (appearance.colourBlind && !b.friendly) ctx.setLineDash([6, 5]);
       ctx.beginPath();
       ctx.arc(b.x, b.y, b.r, 0, TAU);
       ctx.stroke();
     });
     glow(colour, 1.5, 14, () => {
-      ctx.globalAlpha = 0.8;
+      ctx.globalAlpha = appearance.colourBlind ? 1 : 0.8;
       ctx.beginPath();
       ctx.arc(b.x, b.y, b.r * 0.62, 0, TAU);
       ctx.stroke();
@@ -1326,7 +1546,7 @@ function drawParticles() {
   ctx.save();
   for (const p of game.particles) {
     ctx.globalAlpha = clamp(p.life / p.maxLife, 0, 1);
-    ctx.fillStyle = p.colour;
+    ctx.fillStyle = resolveColour(p.colour);
     ctx.fillRect(p.x, p.y, p.size, p.size);
   }
   ctx.restore();
@@ -1358,12 +1578,20 @@ function drawHud() {
   for (let i = 0; i < game.cities.length; i++) {
     const on = game.cities[i].alive;
     ctx.save();
-    ctx.strokeStyle = on ? PALETTE.green : PALETTE.red;
+    ctx.strokeStyle = resolveColour(on ? PALETTE.green : PALETTE.red);
     ctx.shadowColor = ctx.strokeStyle;
-    ctx.shadowBlur = on ? 8 : 0;
+    ctx.shadowBlur = on ? 8 * activeTheme.glow : 0;
     ctx.lineWidth = 2;
-    ctx.globalAlpha = on ? 1 : 0.4;
+    ctx.globalAlpha = 1;
     ctx.strokeRect(96 + i * 16, 55, 10, 12);
+    if (!on) {
+      ctx.beginPath();
+      ctx.moveTo(96 + i * 16, 55);
+      ctx.lineTo(106 + i * 16, 67);
+      ctx.moveTo(106 + i * 16, 55);
+      ctx.lineTo(96 + i * 16, 67);
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -1376,7 +1604,7 @@ function drawHud() {
   });
 
   if (alive === 1 && game.state === STATE.PLAYING) {
-    const a = 0.5 + 0.5 * Math.sin(game.time * 6);
+    const a = textPulse(6);
     ctx.save();
     ctx.globalAlpha = a;
     text("LAST CITY", CONFIG.W / 2, 92, { size: 16, colour: PALETTE.red, align: "center" });
@@ -1390,7 +1618,8 @@ function drawHud() {
 
 function dimScreen(alpha = 0.72) {
   ctx.save();
-  ctx.fillStyle = `rgba(2,4,8,${alpha})`;
+  ctx.fillStyle = activeTheme.background;
+  ctx.globalAlpha = alpha;
   ctx.fillRect(0, 0, CONFIG.W, CONFIG.H);
   ctx.restore();
 }
@@ -1404,7 +1633,7 @@ function drawOverlays() {
     text("DEFENCE", CONFIG.W / 2, 330 + bob, { size: 96, colour: PALETTE.magenta, align: "center", blur: 30 });
 
     ctx.save();
-    ctx.globalAlpha = 0.5 + 0.5 * Math.sin(game.time * 3.4);
+    ctx.globalAlpha = textPulse(3.4);
     text("CLICK OR PRESS SPACE TO DEFEND", CONFIG.W / 2, 420, { size: 24, colour: PALETTE.white, align: "center" });
     ctx.restore();
 
@@ -1422,7 +1651,7 @@ function drawOverlays() {
 
   if (game.state === STATE.WAVEBREAK) {
     ctx.save();
-    ctx.globalAlpha = clamp(game.breakTimer / CONFIG.waveBreakTime, 0, 1) * 0.9 + 0.1;
+    ctx.globalAlpha = activeTheme.textAlpha + clamp(game.breakTimer / CONFIG.waveBreakTime, 0, 1) * (1 - activeTheme.textAlpha);
     const lines = game.bonusLines;
     const top = 230;
     text(lines[0], CONFIG.W / 2, top, { size: 46, colour: PALETTE.green, align: "center" });
@@ -1449,7 +1678,7 @@ function drawOverlays() {
 
     if (game.score >= game.highScore && game.score > 0) {
       ctx.save();
-      ctx.globalAlpha = 0.5 + 0.5 * Math.sin(game.time * 7);
+      ctx.globalAlpha = textPulse(7);
       text("NEW HIGH SCORE", CONFIG.W / 2, 440, { size: 28, colour: PALETTE.amber, align: "center" });
       ctx.restore();
     } else {
@@ -1460,7 +1689,7 @@ function drawOverlays() {
 
     if (game.idleTimer > 1.0) {
       ctx.save();
-      ctx.globalAlpha = 0.5 + 0.5 * Math.sin(game.time * 3.4);
+      ctx.globalAlpha = textPulse(3.4);
       text("CLICK OR PRESS SPACE TO PLAY AGAIN", CONFIG.W / 2, 520, { size: 22, colour: PALETTE.white, align: "center" });
       ctx.restore();
     }

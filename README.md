@@ -32,6 +32,29 @@ The game letterboxes itself to any window size and works offline.
 
 Touch input is mapped to the same handlers, so it plays on a tablet.
 
+## Appearance and colour-blind-friendly mode
+
+The **Theme** selector above the playfield defaults to **System**, following
+your device's light/dark preference and updating when that preference changes.
+Choose **Light** or **Dark** to override it. Both retain the 80s vector arcade
+style: dark mode uses glowing neon, while light mode uses warm cream, dark ink,
+teal and raspberry accents.
+
+Enable **Colour-blind-friendly** for either light or dark mode. These themes use
+high-contrast blue/orange accents without CRT shading or glow. Incoming bombs
+are diamonds with dashed trails, friendly bolts remain round, and hostile blast
+rings are dashed rather than solid. Lost cities and empty/destroyed batteries
+have explicit labels; lost city HUD indicators are crossed out in every theme.
+Ship types retain their distinct silhouettes. Important information therefore
+does not depend on distinguishing red from green or choosing a colour-blindness
+subtype.
+
+Controls support keyboard focus and touch without firing a shot or starting the
+game. Appearance changes preserve your current game. Preferences are saved
+locally, separately from your high score; a message appears if browser storage
+is unavailable. These are visual accessibility options, not screen-reader
+gameplay or keyboard-only aiming.
+
 ## How it plays
 
 You defend three cities with four laser batteries. Clicking fires a bolt from
@@ -80,3 +103,12 @@ the same machine.
 All difficulty constants live in the `CONFIG` object at the top of the script in
 `index.html` — ship speeds, ammo per battery, wave sizes, blast radius, spawn
 intervals. Adjust them there if the event crowd needs it easier or harder.
+
+## Development checks
+
+The game still needs no build step or runtime dependencies. With Node.js
+installed, run the appearance regression checks with:
+
+```sh
+node --test tests/appearance.test.cjs
+```
